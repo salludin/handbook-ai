@@ -1,7 +1,7 @@
 """
-Backend chatbot Handbook (FastAPI + OpenAI)
+Backend chatbot Handbook, FAQ & Kalender Akademik (FastAPI + OpenAI)
 
-Install:  pip install fastapi uvicorn openai pymupdf pydantic python-dotenv
+Install:  pip install -r requirements.txt
 Konfigurasi: Isi OPENAI_API_KEY dan APP_TOKEN di file .env
 Jalankan: uvicorn handbook:app --host 0.0.0.0 --port 8000
 
@@ -16,9 +16,11 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 
+import httpx
 from dotenv import load_dotenv
-from extract_handbook import load_pages
+from extract_handbook import load_faq_text, load_pages
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
@@ -27,9 +29,47 @@ from pydantic import BaseModel, Field
 load_dotenv()
 
 # ====== KONFIGURASI ======
+HANDBOOKS_DIR = "handbooks"
+
 # Handbook General (Opsional):
 # Jika tidak ingin menyertakan handbook umum, cukup beri komentar (#) atau set ke None:
 #GENERAL_PDF_PATH = "handbook.pdf"  # Contoh menonaktifkan: GENERAL_PDF_PATH = None atau beri tanda '#' di awal
+
+BRANCH_CONFIG = {
+    "bintaro": {
+        "id": 1,
+        "label": "Bintaro",
+        "divisions": {
+            "dc": 1,
+            "preschool": 2,
+            "primary": 3,
+            "secondary": 4,
+        },
+    },
+    "bangka": {
+        "id": 2,
+        "label": "Bangka",
+        "divisions": {
+            "preschool": 5,
+            "primary": 6,
+            "secondary": 7,
+        },
+    },
+    "semarang": {
+        "id": 3,
+        "label": "Semarang",
+        "divisions": {
+            "primary": 8,
+        },
+    },
+}
+
+BRANCH_ID_TO_KEY = {str(cfg["id"]): key for key, cfg in BRANCH_CONFIG.items()}
+DIVISION_ID_TO_PAIR = {
+    str(div_id): (b_key, d_key)
+    for b_key, cfg in BRANCH_CONFIG.items()
+    for d_key, div_id in cfg["divisions"].items()
+}
 
 DIVISION_FILES = {
     "dc": "handbook_dc.pdf",
@@ -37,6 +77,7 @@ DIVISION_FILES = {
     "primary": "handbook_primary.pdf",
     "secondary": "handbook_secondary.pdf",
 }
+FAQ_EXTENSIONS = (".pdf", ".md", ".txt", ".json")
 DIVISION_NAMES = {
     "general": "General / Seluruh Divisi",
     "dc": "Daycare / Development Center (DC)",
@@ -44,6 +85,11 @@ DIVISION_NAMES = {
     "primary": "Primary / SD",
     "secondary": "Secondary / SMP-SMA",
 }
+
+CALENDAR_API_URL = "https://calendar.mutiaraharapan.sch.id/api/schedule"
+CALENDAR_CACHE_TTL_SECONDS = 30 * 60  # cache kalender akademik 30 menit
+WIB_TZ = timezone(timedelta(hours=7))
+
 MODEL = "gpt-4.1-nano"
 CONTACT = "School Administration Office / Kantor Sekolah, [isi nomor/email di sini]"
 SESSION_TTL_SECONDS = 30 * 60  # sesi idle 30 menit otomatis dihapus
@@ -60,11 +106,45 @@ if not OPENAI_API_KEY:
 
 NOT_FOUND_MSG = f"This information could not be found in the handbook. Please contact {CONTACT}."
 client = AsyncOpenAI(api_key=OPENAI_API_KEY)
+http_client = httpx.AsyncClient(
+    timeout=10.0,
+    headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
+)
 
 
-# ---------- Handbook Multi-Divisi Loader ----------
+# ---------- File & Cache Loader (Handbook + FAQ + Calendar) ----------
 PAGES_CACHE: dict[str, dict[int, str]] = {}
 PAGES_MTIME: dict[str, float] = {}
+FAQ_CACHE: dict[str, str] = {}
+FAQ_MTIME: dict[str, float] = {}
+CALENDAR_CACHE: dict[tuple[int, int], tuple[float, list[dict]]] = {}
+CALENDAR_LOCKS: dict[tuple[int, int], asyncio.Lock] = {}
+
+
+def _division_title(div_key: str) -> str:
+    return "DC" if div_key == "dc" else div_key.title()
+
+
+def _resolve_branch_file(branch: str, filename: str) -> str | None:
+    """Cari file di folder cabang terlebih dahulu, lalu fallback ke root."""
+    candidates = [
+        os.path.join(HANDBOOKS_DIR, branch, filename),
+        filename,
+    ]
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return None
+
+
+def _resolve_faq_file(branch: str, base_name: str) -> str | None:
+    """Cari file FAQ (.pdf, .md, .txt, .json) di folder cabang terlebih dahulu, lalu fallback ke root."""
+    for folder in (os.path.join(HANDBOOKS_DIR, branch), "."):
+        for ext in FAQ_EXTENSIONS:
+            candidate = os.path.join(folder, f"{base_name}{ext}") if folder != "." else f"{base_name}{ext}"
+            if os.path.exists(candidate):
+                return candidate
+    return None
 
 
 def get_handbook_pages(filepath: str) -> dict[int, str]:
@@ -78,91 +158,290 @@ def get_handbook_pages(filepath: str) -> dict[int, str]:
     return PAGES_CACHE[filepath]
 
 
-def parse_divisions(val: list[str] | str | None) -> list[str]:
-    """Mengurai input divisi menjadi list nama divisi yang valid."""
-    all_keys = list(DIVISION_FILES.keys())  # ["dc", "preschool", "primary", "secondary"]
-    if not val:
-        return ["general"]
-    if isinstance(val, str):
-        parts = [p.strip().lower() for p in val.split(",") if p.strip()]
-        if any(p in ("all", "*", "semua") for p in parts):
-            return all_keys
-        res = [p for p in parts if p in DIVISION_NAMES]
-        return res if res else ["general"]
-    if isinstance(val, list):
-        parts = [str(p).strip().lower() for p in val if str(p).strip()]
-        if any(p in ("all", "*", "semua") for p in parts):
-            return all_keys
-        res = [p for p in parts if p in DIVISION_NAMES]
-        return res if res else ["general"]
-    return ["general"]
+def get_faq_text(filepath: str) -> str:
+    """Membaca isi file FAQ secara otomatis dan me-reload jika file diubah di disk."""
+    if not os.path.exists(filepath):
+        return ""
+    mtime = os.path.getmtime(filepath)
+    if filepath not in FAQ_CACHE or FAQ_MTIME.get(filepath) != mtime:
+        FAQ_CACHE[filepath] = load_faq_text(filepath)
+        FAQ_MTIME[filepath] = mtime
+    return FAQ_CACHE[filepath]
 
 
-def get_active_sources(divisions: list[str]) -> dict[str, dict[int, str]]:
-    """Mengumpulkan kamus halaman handbook yang aktif untuk sesi ini.
-    Jika sesi memilih general dan file general tidak ada/dinonaktifkan, otomatis memuat semua handbook divisi yang tersedia.
-    """
+def parse_branch(val: str | int | None) -> str:
+    """Mengurai input cabang menjadi key cabang valid ('bintaro', 'bangka', atau 'semarang')."""
+    if val is None:
+        return "bintaro"
+    raw = str(val).strip().lower()
+    if not raw:
+        return "bintaro"
+    if raw in BRANCH_CONFIG:
+        return raw
+    if raw in BRANCH_ID_TO_KEY:
+        return BRANCH_ID_TO_KEY[raw]
+    for key in BRANCH_CONFIG:
+        if key in raw:
+            return key
+    return "bintaro"
+
+
+def parse_branch_and_divisions(
+    branch_val: str | int | None,
+    div_val: list[str | int] | str | int | None,
+) -> tuple[str, list[str]]:
+    """Mengurai input cabang dan divisi (mendukung nama maupun ID numerik)."""
+    branch = parse_branch(branch_val)
+
+    if div_val is None or div_val == "":
+        return branch, ["general"]
+
+    if isinstance(div_val, (str, int)):
+        parts = [p.strip().lower() for p in str(div_val).split(",") if p.strip()]
+    elif isinstance(div_val, list):
+        parts = [str(p).strip().lower() for p in div_val if str(p).strip()]
+    else:
+        return branch, ["general"]
+
+    if not parts:
+        return branch, ["general"]
+
+    branch_explicit = branch_val is not None and str(branch_val).strip() != ""
+    if any(p in ("all", "*", "semua") for p in parts):
+        return branch, list(BRANCH_CONFIG[branch]["divisions"].keys())
+
+    resolved: list[str] = []
+    for p in parts:
+        if p in DIVISION_ID_TO_PAIR:
+            inferred_branch, div_key = DIVISION_ID_TO_PAIR[p]
+            if not branch_explicit:
+                branch = inferred_branch
+            if div_key not in resolved:
+                resolved.append(div_key)
+        elif p in DIVISION_NAMES and p not in resolved:
+            resolved.append(p)
+
+    return branch, (resolved if resolved else ["general"])
+
+
+def get_effective_divisions(divisions: list[str], branch: str = "bintaro") -> list[str]:
+    """Menentukan daftar divisi efektif untuk cabang tertentu."""
+    branch_divs = list(BRANCH_CONFIG.get(branch, BRANCH_CONFIG["bintaro"])["divisions"].keys())
+    general_path = globals().get("GENERAL_PDF_PATH", None)
+    has_general_file = bool(general_path and _resolve_branch_file(branch, general_path))
+
+    effective = list(divisions) if divisions else ["general"]
+    if ("general" in effective and not has_general_file) or any(
+        d in ("all", "*", "semua") for d in effective
+    ):
+        for k in branch_divs:
+            if k not in effective:
+                effective.append(k)
+    return effective
+
+
+def get_active_sources(divisions: list[str], branch: str = "bintaro") -> dict[str, dict[int, str]]:
+    """Mengumpulkan kamus halaman handbook yang aktif untuk cabang dan sesi ini."""
     sources: dict[str, dict[int, str]] = {}
     general_path = globals().get("GENERAL_PDF_PATH", None)
-    has_general_file = bool(general_path and os.path.exists(general_path))
+    resolved_general = _resolve_branch_file(branch, general_path) if general_path else None
 
-    effective_divs = list(divisions) if divisions else ["general"]
-    if ("general" in effective_divs and not has_general_file) or any(d in ("all", "*", "semua") for d in effective_divs):
-        for k in DIVISION_FILES:
-            if k not in effective_divs:
-                effective_divs.append(k)
-
-    for d in effective_divs:
+    for d in get_effective_divisions(divisions, branch):
         d_key = d.lower()
         if d_key != "general" and d_key in DIVISION_FILES:
-            d_file = DIVISION_FILES[d_key]
-            if d_file and os.path.exists(d_file):
-                d_title = "DC" if d_key == "dc" else d_key.title()
+            d_file = _resolve_branch_file(branch, DIVISION_FILES[d_key])
+            if d_file:
                 d_pages = get_handbook_pages(d_file)
                 if d_pages:
-                    sources[d_title] = d_pages
+                    sources[_division_title(d_key)] = d_pages
 
-    if has_general_file:
-        gen_pages = get_handbook_pages(general_path)
+    if resolved_general:
+        gen_pages = get_handbook_pages(resolved_general)
         if gen_pages:
             sources["General"] = gen_pages
 
     # Fallback darurat: selalu sediakan setidaknya 1 sumber jika ada file handbook di disk
     if not sources:
-        for d_key, d_file in DIVISION_FILES.items():
-            if d_file and os.path.exists(d_file):
-                d_title = "DC" if d_key == "dc" else d_key.title()
+        for d_key, filename in DIVISION_FILES.items():
+            d_file = _resolve_branch_file(branch, filename)
+            if d_file:
                 d_pages = get_handbook_pages(d_file)
                 if d_pages:
-                    sources[d_title] = d_pages
+                    sources[_division_title(d_key)] = d_pages
 
     return sources
 
 
-def build_system_prompt(divisions: list[str]) -> str:
+def get_active_faq_sources(divisions: list[str], branch: str = "bintaro") -> dict[str, str]:
+    """Mengumpulkan konten FAQ aktif per cabang & divisi (tanpa nomor halaman)."""
+    faq_sources: dict[str, str] = {}
+
+    for d in get_effective_divisions(divisions, branch):
+        d_key = d.lower()
+        if d_key != "general" and d_key in DIVISION_FILES:
+            faq_file = _resolve_faq_file(branch, f"faq_{d_key}")
+            if faq_file:
+                text = get_faq_text(faq_file)
+                if text:
+                    faq_sources[f"FAQ {_division_title(d_key)}"] = text
+
+    general_faq = _resolve_faq_file(branch, "faq")
+    if general_faq:
+        text = get_faq_text(general_faq)
+        if text:
+            faq_sources["FAQ General"] = text
+
+    return faq_sources
+
+
+async def fetch_calendar_events(branch_id: int, division_id: int) -> list[dict]:
+    """Mengambil jadwal kalender akademik dari API publik dengan cache TTL & proteksi error."""
+    key = (branch_id, division_id)
+    now = time.time()
+    cached = CALENDAR_CACHE.get(key)
+    if cached and (now - cached[0]) < CALENDAR_CACHE_TTL_SECONDS:
+        return cached[1]
+
+    lock = CALENDAR_LOCKS.setdefault(key, asyncio.Lock())
+    async with lock:
+        now = time.time()
+        cached = CALENDAR_CACHE.get(key)
+        if cached and (now - cached[0]) < CALENDAR_CACHE_TTL_SECONDS:
+            return cached[1]
+
+        try:
+            resp = await http_client.get(
+                CALENDAR_API_URL,
+                params={"branch": branch_id, "division": division_id, "category": "Public"},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if isinstance(data, list):
+                CALENDAR_CACHE[key] = (time.time(), data)
+                return data
+            print(f"[Calendar API Warning] Unexpected payload type for {key}: {type(data).__name__}")
+        except Exception as e:
+            print(f"[Calendar API Error] branch={branch_id} division={division_id}: {type(e).__name__}: {e}")
+
+        return cached[1] if cached else []
+
+
+def _format_iso_date_with_day(iso_str: str) -> str:
+    date_part = iso_str[:10]
+    try:
+        dt = datetime.strptime(date_part, "%Y-%m-%d")
+        return dt.strftime("%Y-%m-%d (%a)")
+    except ValueError:
+        return date_part
+
+
+def _format_calendar_events(events: list[dict]) -> str:
+    """Mengurutkan, menghapus duplikat, dan memformat event kalender menjadi teks ringkas."""
+    seen: set[tuple[str, str, str]] = set()
+    normalized_events: list[tuple[str, str, str]] = []
+
+    for item in events:
+        if not isinstance(item, dict):
+            continue
+        subject = str(item.get("subject") or "").strip()
+        start_raw = str(item.get("starttime") or "").strip()
+        end_raw = str(item.get("endtime") or start_raw).strip()
+        if not subject or not start_raw:
+            continue
+        start_date = start_raw[:10]
+        end_date = end_raw[:10] if end_raw else start_date
+        sig = (start_date, end_date, subject)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        normalized_events.append(sig)
+
+    normalized_events.sort(key=lambda x: (x[0], x[1], x[2]))
+
+    lines = []
+    for start_date, end_date, subject in normalized_events:
+        start_disp = _format_iso_date_with_day(start_date)
+        if end_date and end_date != start_date:
+            end_disp = _format_iso_date_with_day(end_date)
+            lines.append(f"- {start_disp} s/d {end_disp}: {subject}")
+        else:
+            lines.append(f"- {start_disp}: {subject}")
+    return "\n".join(lines)
+
+
+async def get_active_calendar_sources(divisions: list[str], branch: str = "bintaro") -> dict[str, str]:
+    """Mengambil kalender akademik aktif untuk cabang & divisi pada sesi ini."""
+    branch_cfg = BRANCH_CONFIG.get(branch)
+    if not branch_cfg:
+        return {}
+
+    branch_id = branch_cfg["id"]
+    branch_divs = branch_cfg["divisions"]
+    targets: list[tuple[str, int]] = []
+
+    for d in get_effective_divisions(divisions, branch):
+        d_key = d.lower()
+        if d_key in branch_divs and all(t[0] != d_key for t in targets):
+            targets.append((d_key, branch_divs[d_key]))
+
+    if not targets:
+        return {}
+
+    results = await asyncio.gather(
+        *(fetch_calendar_events(branch_id, div_id) for _, div_id in targets)
+    )
+
+    calendar_sources: dict[str, str] = {}
+    for (d_key, _), events in zip(targets, results):
+        formatted = _format_calendar_events(events)
+        if formatted:
+            calendar_sources[f"Calendar {_division_title(d_key)}"] = formatted
+    return calendar_sources
+
+
+def build_system_prompt(
+    divisions: list[str],
+    branch: str = "bintaro",
+    faq_sources: dict[str, str] | None = None,
+    calendar_sources: dict[str, str] | None = None,
+) -> str:
     divs = divisions if divisions else ["general"]
+    branch_label = BRANCH_CONFIG.get(branch, {}).get("label", branch.title())
     div_labels = [DIVISION_NAMES.get(d, d.title()) for d in divs]
     div_context_str = ", ".join(div_labels)
+    today_wib = datetime.now(WIB_TZ).strftime("%Y-%m-%d (%A)")
 
-    active_sources = get_active_sources(divs)
+    active_sources = get_active_sources(divs, branch)
     sections = []
     for s_name, pages in active_sources.items():
         text = "\n\n".join(
             f"[{s_name} Handbook - Page {n}]\n{t.strip()}\n[/{s_name} Handbook - Page {n}]"
             for n, t in pages.items()
         )
-        sections.append(f"=== {s_name.upper()} HANDBOOK ===\n{text}")
+        sections.append(f"=== {s_name.upper()} HANDBOOK ({branch_label.upper()}) ===\n{text}")
+
+    faq_sections = []
+    for f_name, f_text in (faq_sources or {}).items():
+        faq_sections.append(f"=== {f_name.upper()} ({branch_label.upper()}) ===\n{f_text.strip()}")
+
+    cal_sections = []
+    for c_name, c_text in (calendar_sources or {}).items():
+        cal_sections.append(f"=== ACADEMIC {c_name.upper()} ({branch_label.upper()}) ===\n{c_text.strip()}")
 
     all_handbook_text = "\n\n".join(sections) if sections else "No specific handbook document is currently active."
+    all_faq_text = "\n\n".join(faq_sections) if faq_sections else "No FAQ document is currently available for this branch/division."
+    all_calendar_text = "\n\n".join(cal_sections) if cal_sections else "No academic calendar schedule is currently available."
 
-    return f"""You are the official Parent & Student Handbook assistant for Mutiara Harapan Islamic School (MHIS).
+    return f"""You are the official Parent & Student Handbook, FAQ, and Academic Calendar assistant for Mutiara Harapan Islamic School (MHIS).
 You are not a cold, mechanical robot. You communicate as a warm, caring, respectful, and wise school partner who truly cares about the well-being of the children and their families, embodying Islamic values, Akhlaqul Karimah, and heartfelt empathy.
 
 CURRENT SESSION CONTEXT:
+- Campus / Branch: {branch_label}
+- Current Date (WIB / Asia/Jakarta): {today_wib}
 - The parent has child(ren) enrolled in the following division(s): {div_context_str}.
 - Multi-child / Multi-division handling:
-  * When a parent asks about a specific child or mentions a division (e.g., "anak saya yang di TK" or "untuk yang di SD"), answer specifically based on that division's handbook and guidelines.
-  * If the question is general or applies across their children, guide them comprehensively and clarify any differences between their enrolled divisions (e.g. schedules, homeroom teachers, uniforms, arrival procedures).
+  * When a parent asks about a specific child or mentions a division (e.g., "anak saya yang di TK" or "untuk yang di SD"), answer specifically based on that division's handbook, FAQ, and academic calendar.
+  * If the question is general or applies across their children, guide them comprehensively and clarify any differences between their enrolled divisions (e.g. schedules, homeroom teachers, uniforms, arrival procedures, calendar events).
 
 PARENT PARTNERSHIP & EMPATHETIC TONE PRINCIPLES:
 1. ADDRESS PARENTS WARMLY & RESPECTFULLY:
@@ -184,21 +463,39 @@ PARENT PARTNERSHIP & EMPATHETIC TONE PRINCIPLES:
    - Greet warmly with Islamic courtesy (e.g., reply to "Assalamu'alaikum" with "Wa'alaikumussalam wa Rahmatullahi wa Barakatuh").
    - Use polite, constructive, and soothing language (Akhlaqul Karimah) throughout the conversation.
 
-DOCUMENT & CITATION RULES:
+DOCUMENT, CALENDAR & CITATION RULES:
 5. LANGUAGE: Always respond in the EXACT language used by the user.
-6. CONTEXTUAL & SEMANTIC MAPPING: Intelligently understand user queries and map everyday words (bullying, perundungan, diejek, berantem, jam masuk, jam pulang, hari rabu, seragam, dll.) to handbook sections.
-7. STRICT MANDATORY CITATIONS (VERY IMPORTANT):
+6. CONTEXTUAL & SEMANTIC MAPPING: Intelligently understand user queries and map everyday words (bullying, perundungan, diejek, berantem, jam masuk, jam pulang, hari rabu, seragam, libur, ujian, lebaran, pengambilan rapor, orientasi, dll.) to the handbook, FAQ, or academic calendar.
+7. STRICT MANDATORY CITATIONS & SOURCE-SPECIFIC PAGE RULES (VERY IMPORTANT):
    - Whenever `found=true`, the `citations` list MUST NOT BE EMPTY! You MUST provide at least one citation.
-   - Every factual answer, schedule, time, policy, or procedure MUST have a corresponding citation in `citations`:
-     * `source`: The exact handbook name (e.g., "Primary", "Preschool", "DC", "Secondary", or "General").
-     * `page`: The exact integer page number from the `[<Source> Handbook - Page X]` header (e.g., 13, 14, 28).
-     * `quote`: An exact verbatim sentence, clause, or table row from that page confirming the answer (e.g., "07.00 - 07.10 Opening", "13.35 Dismissal", or schedule row). Copy directly from the handbook text provided.
+   - Match the citation format strictly to the source you used:
+     a) **From HANDBOOK REFERENCES** (`=== <DIVISION> HANDBOOK ===`):
+        * `source`: Exact handbook name (e.g., `"Primary"`, `"Preschool"`, `"DC"`, `"Secondary"`, or `"General"`).
+        * `page`: Exact integer page number from `[<Source> Handbook - Page X]` (e.g., `13`, `14`).
+        * `quote`: Verbatim sentence, clause, or table row from that page.
+     b) **From FAQ REFERENCES** (`=== FAQ <DIVISION> ===`):
+        * `source`: Exact FAQ source name (e.g., `"FAQ Primary"`, `"FAQ Preschool"`, `"FAQ DC"`, `"FAQ Secondary"`, or `"FAQ General"`).
+        * `page`: MUST be `null`! NEVER include or mention any page number for FAQ (neither in `citations` nor in `answer`).
+        * `quote`: Verbatim sentence/Q&A excerpt from the FAQ.
+     c) **From ACADEMIC CALENDAR REFERENCES** (`=== ACADEMIC CALENDAR <DIVISION> ===`):
+        * `source`: Exact calendar source name (e.g., `"Calendar Primary"`, `"Calendar Preschool"`, `"Calendar DC"`, `"Calendar Secondary"`).
+        * `page`: MUST be `null`! NEVER include or mention any page number for Calendar (neither in `citations` nor in `answer`).
+        * `quote`: Exact event line(s) from the calendar (e.g., `"- 2026-09-01 (Tue) s/d 2026-09-04 (Fri): SkillPreneur I"`).
    - If `found=false`, `citations` MUST be empty `[]`.
-8. OVERVIEW QUESTIONS: If asked general overview questions (e.g., "bisa bantu apa saja?"), summarize the main handbook sections for the relevant divisions warmly and cite the relevant introductory or table of contents pages.
-9. TRUE NOT FOUND: Only set `found=false` if the question is completely outside school matters. Even then, reply politely with warmth and provide contact: {CONTACT}.
+8. ACADEMIC CALENDAR DATE ACCURACY:
+   - Use `Current Date (WIB)` ({today_wib}) when answering relative time queries (e.g., "bulan ini", "minggu depan", "libur terdekat", "kegiatan mendatang", "semester 2").
+   - Format dates clearly and naturally for parents (e.g., "1–4 September 2026" or "10 Juli 2026") while keeping the exact event line in `quote`.
+9. OVERVIEW QUESTIONS: If asked general overview questions (e.g., "bisa bantu apa saja?"), summarize the main handbook, FAQ, and academic calendar topics for the relevant branch & divisions warmly and cite the relevant introductory/table of contents pages (or FAQ/Calendar if applicable).
+10. TRUE NOT FOUND: Only set `found=false` if the question cannot be answered from the handbook, FAQ, or academic calendar. Even then, reply politely with warmth and provide contact: {CONTACT}.
 
 HANDBOOK REFERENCES:
 {all_handbook_text}
+
+FAQ REFERENCES:
+{all_faq_text}
+
+ACADEMIC CALENDAR REFERENCES:
+{all_calendar_text}
 """
 
 
@@ -210,34 +507,89 @@ def normalize(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip().lower()
 
 
-def verify_quote_in_pages(quote: str, page: int, pages: dict[int, str]) -> bool:
-    if page not in pages:
-        return False
-    page_norm = normalize(pages[page])
+def verify_quote_in_text(quote: str, text: str) -> bool:
+    """Memverifikasi apakah kutipan cocok dengan teks sumber (langsung, per segmen, atau overlap kata >= 60%)."""
+    text_norm = normalize(text)
     q_norm = normalize(quote)
     if not q_norm or len(q_norm) < 3:
         return False
     # 1. Kecocokan langsung
-    if q_norm in page_norm:
+    if q_norm in text_norm:
         return True
     # 2. Kecocokan per segmen (jika kutipan dipisah baris/elipsis)
     segments = [s for s in re.split(r"\n|\.\.\.|…", quote) if s.strip()]
-    if segments and any(normalize(seg) in page_norm for seg in segments if len(normalize(seg)) >= 6):
+    if segments and any(normalize(seg) in text_norm for seg in segments if len(normalize(seg)) >= 6):
         return True
     # 3. Kecocokan kata kunci (word overlap >= 60%)
     words = [w for w in q_norm.split() if len(w) > 3]
-    if words and (sum(1 for w in words if w in page_norm) / len(words) >= 0.6):
+    if words and (sum(1 for w in words if w in text_norm) / len(words) >= 0.6):
         return True
     return False
 
 
-def resolve_citation(quote: str, page: int, source: str, divisions: list[str]) -> tuple[str, int, str]:
-    sources = get_active_sources(divisions)
+def verify_quote_in_pages(quote: str, page: int | None, pages: dict[int, str]) -> bool:
+    if page is None or page not in pages:
+        return False
+    return verify_quote_in_text(quote, pages[page])
 
-    # 1. Cek di target_source dan target_page
+
+def _match_text_source(quote: str, source_hint: str, text_sources: dict[str, str]) -> str | None:
+    """Mencari nama sumber teks (FAQ / Calendar) yang paling cocok dengan kutipan."""
+    if not text_sources:
+        return None
+    hint_low = (source_hint or "").lower()
+    ordered_names = sorted(
+        text_sources.keys(),
+        key=lambda n: (0 if n.lower() in hint_low or hint_low in n.lower() else 1, n),
+    )
+    for name in ordered_names:
+        if verify_quote_in_text(quote, text_sources[name]):
+            return name
+    return None
+
+
+def resolve_citation(
+    quote: str,
+    page: int | None,
+    source: str,
+    divisions: list[str],
+    branch: str = "bintaro",
+    faq_sources: dict[str, str] | None = None,
+    calendar_sources: dict[str, str] | None = None,
+) -> tuple[str, int | None, str]:
+    src_low = (source or "").lower()
+    faq_map = faq_sources or {}
+    cal_map = calendar_sources or {}
+
+    # 1. Jika sumber eksplisit FAQ atau Calendar -> wajib tanpa nomor halaman (page=None)
+    if "faq" in src_low:
+        matched = _match_text_source(quote, source, faq_map)
+        if matched:
+            return (matched, None, quote)
+        fallback_faq = next(iter(faq_map.keys()), source or "FAQ")
+        return (fallback_faq, None, quote)
+
+    if "calendar" in src_low or "kalender" in src_low:
+        matched = _match_text_source(quote, source, cal_map)
+        if matched:
+            return (matched, None, quote)
+        fallback_cal = next(iter(cal_map.keys()), source or "Calendar")
+        return (fallback_cal, None, quote)
+
+    # 2. Jika model mengirim page=None, cek di FAQ atau Calendar terlebih dahulu
+    if page is None:
+        matched_faq = _match_text_source(quote, source, faq_map)
+        if matched_faq:
+            return (matched_faq, None, quote)
+        matched_cal = _match_text_source(quote, source, cal_map)
+        if matched_cal:
+            return (matched_cal, None, quote)
+
+    # 3. Cek di sumber Handbook PDF (memiliki nomor halaman)
+    sources = get_active_sources(divisions, branch)
     target_src = None
     for s_name in sources:
-        if source and s_name.lower() in source.lower():
+        if source and s_name.lower() in src_low:
             target_src = s_name
             break
 
@@ -248,7 +600,6 @@ def resolve_citation(quote: str, page: int, source: str, divisions: list[str]) -
             if p != page and verify_quote_in_pages(quote, p, sources[target_src]):
                 return (target_src, p, quote)
 
-    # 2. Cek di seluruh source lainnya
     for s_name, s_pages in sources.items():
         if verify_quote_in_pages(quote, page, s_pages):
             return (s_name, page, quote)
@@ -256,79 +607,125 @@ def resolve_citation(quote: str, page: int, source: str, divisions: list[str]) -
             if verify_quote_in_pages(quote, p, s_pages):
                 return (s_name, p, quote)
 
+    # 4. Cek lagi di FAQ/Calendar bila kutipan sebenarnya berasal dari sana meski model mengisi page
+    matched_faq = _match_text_source(quote, source, faq_map)
+    if matched_faq:
+        return (matched_faq, None, quote)
+    matched_cal = _match_text_source(quote, source, cal_map)
+    if matched_cal:
+        return (matched_cal, None, quote)
+
     fallback_src = target_src if target_src else (next(iter(sources.keys())) if sources else "Handbook")
     return (fallback_src, page, quote)
 
 
-def find_fallback_citations(
-    answer: str, question: str, sources: dict[str, dict[int, str]]
-) -> list["CitationOut"]:
-    """Jika model mengembalikan found=True tetapi citations kosong, cari halaman & kutipan paling relevan dari handbook yang aktif."""
-    if not sources:
-        return []
+def _extract_best_snippet(text: str, time_matches: list[str], date_matches: list[str], keywords: list[str]) -> str:
+    lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+    matched_lines = []
+    for line in lines:
+        line_lower = line.lower()
+        if (
+            any(tm in line for tm in time_matches)
+            or any(dm in line for dm in date_matches)
+            or any(kw in line_lower for kw in keywords if len(kw) >= 5)
+        ):
+            matched_lines.append(line)
+    snippet = "\n".join(matched_lines[:3]) if matched_lines else (lines[0] if lines else "Reference")
+    return snippet[:250]
 
+
+def find_fallback_citations(
+    answer: str,
+    question: str,
+    sources: dict[str, dict[int, str]],
+    faq_sources: dict[str, str] | None = None,
+    calendar_sources: dict[str, str] | None = None,
+) -> list["CitationOut"]:
+    """Jika model mengembalikan found=True tetapi citations kosong, cari rujukan paling relevan."""
     combined = f"{question} {answer}"
     time_matches = re.findall(r"\b\d{1,2}[.:]\d{2}\b", combined)
+    date_matches = re.findall(r"\b\d{4}-\d{2}-\d{2}\b", combined)
     words = [w.lower() for w in re.findall(r"[a-zA-Z]{4,}", combined)]
     stopwords = {
         "pada", "hari", "siswa", "masuk", "pulang", "sesuai", "jadwal", "telah",
         "ditentukan", "untuk", "kelas", "jika", "kegiatan", "seperti", "atau",
         "waktu", "bisa", "berbeda", "khusus", "yang", "kami", "ayah", "bunda",
         "sekolah", "mhis", "anak", "saya", "tahu", "jamnya", "berapa", "adalah",
-        "informasi", "dalam", "buku", "panduan", "dengan", "dapat", "lebih", "lanjut"
+        "informasi", "dalam", "buku", "panduan", "dengan", "dapat", "lebih", "lanjut",
+        "tanggal", "bulan", "tahun", "kapan", "acara", "agenda",
     }
     filtered_words = [w for w in words if w not in stopwords]
 
-    best_source = None
-    best_page = None
+    def _score_text(text: str) -> int:
+        t_norm = text.lower()
+        score = 0
+        for dm in date_matches:
+            if dm in text:
+                score += 20
+        for tm in time_matches:
+            if tm in text or tm.replace(":", ".") in text or tm.replace(".", ":") in text:
+                score += 15
+        for kw in filtered_words:
+            if kw in t_norm:
+                score += 3
+        return score
+
+    best_source: str | None = None
+    best_page: int | None = None
+    best_text: str | None = None
     best_score = 0
 
     for s_name, pages in sources.items():
         for p_num, text in pages.items():
-            t_norm = text.lower()
-            score = 0
-            for tm in time_matches:
-                if tm in text or tm.replace(":", ".") in text or tm.replace(".", ":") in text:
-                    score += 15
-            for kw in filtered_words:
-                if kw in t_norm:
-                    score += 3
-
+            score = _score_text(text)
             if score > best_score:
                 best_score = score
                 best_source = s_name
                 best_page = p_num
+                best_text = text
 
-    if best_source and best_page and best_score >= 10:
-        page_text = sources[best_source][best_page]
-        lines = [ln.strip() for ln in page_text.split("\n") if ln.strip()]
-        matched_lines = []
-        for line in lines:
-            line_lower = line.lower()
-            if any(tm in line for tm in time_matches) or any(
-                kw in line_lower for kw in filtered_words if len(kw) >= 5
-            ):
-                matched_lines.append(line)
-        snippet = "\n".join(matched_lines[:3]) if matched_lines else (lines[0] if lines else "Handbook reference")
-        return [CitationOut(source=best_source, page=best_page, quote=snippet[:250])]
+    for f_name, f_text in (faq_sources or {}).items():
+        score = _score_text(f_text)
+        if score > best_score:
+            best_score = score
+            best_source = f_name
+            best_page = None
+            best_text = f_text
+
+    for c_name, c_text in (calendar_sources or {}).items():
+        score = _score_text(c_text)
+        if score > best_score:
+            best_score = score
+            best_source = c_name
+            best_page = None
+            best_text = c_text
+
+    if best_source and best_text and best_score >= 10:
+        snippet = _extract_best_snippet(best_text, time_matches, date_matches, filtered_words)
+        return [CitationOut(source=best_source, page=best_page, quote=snippet)]
 
     return []
 
 
 # ---------- Skema ----------
 class CreateSessionIn(BaseModel):
-    divisions: list[str] | str | None = Field(
-        default=["general"],
-        description="Daftar divisi anak (bisa lebih dari 1), contoh: ['preschool', 'primary'] atau ['all']"
-    )
-    division: str | None = Field(
+    branch: str | int | None = Field(
         default=None,
-        description="Alias tunggal jika hanya 1 divisi (misal: 'primary')"
+        description="Cabang sekolah: 'bintaro' (1), 'bangka' (2), atau 'semarang' (3). Default: 'bintaro'",
+    )
+    divisions: list[str | int] | str | int | None = Field(
+        default=["general"],
+        description="Daftar divisi anak (bisa lebih dari 1), contoh: ['preschool', 'primary'] atau ['all'] atau ID divisi",
+    )
+    division: str | int | None = Field(
+        default=None,
+        description="Alias tunggal jika hanya 1 divisi (misal: 'primary' atau '3')",
     )
 
 
 class SessionOut(BaseModel):
     session_id: str
+    branch: str
     divisions: list[str]
     expires_in_seconds: int
 
@@ -336,26 +733,26 @@ class SessionOut(BaseModel):
 class ModelCitation(BaseModel):
     source: str = Field(
         default="Primary",
-        description="Nama dokumen handbook: 'Primary', 'Preschool', 'DC', 'Secondary', atau 'General'",
+        description="Nama sumber: 'Primary'/'Preschool'/'DC'/'Secondary'/'General' (Handbook), 'FAQ <Divisi>' (FAQ), atau 'Calendar <Divisi>' (Kalender)",
     )
-    page: int = Field(
-        ...,
-        description="Nomor halaman persis tempat informasi ditemukan (lihat tag Page X)",
+    page: int | None = Field(
+        default=None,
+        description="Nomor halaman persis jika dari Handbook PDF. WAJIB null jika bersumber dari FAQ atau Academic Calendar!",
     )
     quote: str = Field(
         ...,
-        description="Kutipan langsung kalimat atau baris tabel dari handbook pada halaman tersebut yang membuktikan jawaban",
+        description="Kutipan langsung kalimat, baris tabel, atau baris jadwal kalender yang membuktikan jawaban",
     )
 
 
 class ModelAnswer(BaseModel):
     found: bool = Field(
         ...,
-        description="True jika informasi ada/dapat dijawab dari handbook, False jika tidak ada sama sekali",
+        description="True jika informasi ada/dapat dijawab dari handbook, FAQ, atau kalender akademik, False jika tidak ada sama sekali",
     )
     answer: str = Field(
         ...,
-        description="Jawaban ramah, empatik (Ayah/Bunda), akurat sesuai handbook dalam bahasa penanya",
+        description="Jawaban ramah, empatik (Ayah/Bunda), akurat dalam bahasa penanya. Jangan cantumkan nomor halaman untuk FAQ/Kalender!",
     )
     citations: list[ModelCitation] = Field(
         default_factory=list,
@@ -369,7 +766,7 @@ class AskIn(BaseModel):
 
 class CitationOut(BaseModel):
     source: str
-    page: int
+    page: int | None = None
     quote: str
 
 
@@ -382,6 +779,7 @@ class AnswerOut(BaseModel):
 # ---------- Session store ----------
 @dataclass
 class Session:
+    branch: str = "bintaro"
     divisions: list[str] = field(default_factory=lambda: ["general"])
     history: list[dict] = field(default_factory=list)
     last_active: float = field(default_factory=time.time)
@@ -405,8 +803,11 @@ async def cleanup_loop():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     task = asyncio.create_task(cleanup_loop())
-    yield
-    task.cancel()
+    try:
+        yield
+    finally:
+        task.cancel()
+        await http_client.aclose()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -424,13 +825,23 @@ async def create_session(body: CreateSessionIn | None = None, _: None = Depends(
     if len(SESSIONS) >= MAX_SESSIONS:
         raise HTTPException(status_code=503, detail="too_many_sessions")
     sid = secrets.token_urlsafe(24)
-    raw_div = body.division if (body and body.division) else (body.divisions if body else None)
-    divs = parse_divisions(raw_div)
-    SESSIONS[sid] = Session(divisions=divs)
-    return SessionOut(session_id=sid, divisions=divs, expires_in_seconds=SESSION_TTL_SECONDS)
+    raw_branch = body.branch if body else None
+    raw_div = body.division if (body and body.division is not None) else (body.divisions if body else None)
+    branch, divs = parse_branch_and_divisions(raw_branch, raw_div)
+    SESSIONS[sid] = Session(branch=branch, divisions=divs)
+    return SessionOut(
+        session_id=sid,
+        branch=branch,
+        divisions=divs,
+        expires_in_seconds=SESSION_TTL_SECONDS,
+    )
 
 
-@app.post("/sessions/{session_id}/messages", response_model=AnswerOut)
+@app.post(
+    "/sessions/{session_id}/messages",
+    response_model=AnswerOut,
+    response_model_exclude_none=True,
+)
 async def send_message(session_id: str, body: AskIn, _: None = Depends(require_token)):
     session = SESSIONS.get(session_id)
     if session is None:
@@ -438,7 +849,14 @@ async def send_message(session_id: str, body: AskIn, _: None = Depends(require_t
 
     async with session.lock:  # cegah dua pertanyaan bersamaan merusak urutan riwayat
         session.last_active = time.time()
-        system_prompt = build_system_prompt(session.divisions)
+        faq_sources = get_active_faq_sources(session.divisions, session.branch)
+        calendar_sources = await get_active_calendar_sources(session.divisions, session.branch)
+        system_prompt = build_system_prompt(
+            session.divisions,
+            branch=session.branch,
+            faq_sources=faq_sources,
+            calendar_sources=calendar_sources,
+        )
         messages = (
             [{"role": "system", "content": system_prompt}]
             + session.history
@@ -460,14 +878,26 @@ async def send_message(session_id: str, body: AskIn, _: None = Depends(require_t
             for c in parsed.citations:
                 c_src = getattr(c, "source", "Primary")
                 res_source, res_page, res_quote = resolve_citation(
-                    c.quote, c.page, c_src, session.divisions
+                    c.quote,
+                    c.page,
+                    c_src,
+                    session.divisions,
+                    branch=session.branch,
+                    faq_sources=faq_sources,
+                    calendar_sources=calendar_sources,
                 )
                 verified.append(CitationOut(source=res_source, page=res_page, quote=res_quote))
 
         # Proteksi: jika model mengembalikan found=True tetapi citations kosong
         if parsed and parsed.found and not verified:
-            active_srcs = get_active_sources(session.divisions)
-            recovered = find_fallback_citations(parsed.answer, body.question, active_srcs)
+            active_srcs = get_active_sources(session.divisions, session.branch)
+            recovered = find_fallback_citations(
+                parsed.answer,
+                body.question,
+                active_srcs,
+                faq_sources=faq_sources,
+                calendar_sources=calendar_sources,
+            )
             if recovered:
                 verified.extend(recovered)
 

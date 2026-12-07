@@ -88,10 +88,11 @@ DIVISION_NAMES = {
 }
 
 CALENDAR_API_URL = "https://calendar.mutiaraharapan.sch.id/api/schedule"
-CALENDAR_CACHE_TTL_SECONDS = 30 * 60  # cache kalender akademik 30 menit
+CALENDAR_CACHE_TTL_SECONDS = 24 * 60 * 60  # cache kalender akademik 24 jam (1 hari)
+DOC_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60  # cache handbook & FAQ 7 hari
 WIB_TZ = timezone(timedelta(hours=7))
 
-MODEL = "gpt-4.1-nano"
+MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna")
 CONTACT = "School Administration Office / Kantor Sekolah, [isi nomor/email di sini]"
 SESSION_TTL_SECONDS = 30 * 60  # sesi idle 30 menit otomatis dihapus
 MAX_HISTORY_MESSAGES = 12  # 6 tanya-jawab terakhir yang dikirim ke model
@@ -114,10 +115,10 @@ http_client = httpx.AsyncClient(
 
 
 # ---------- File & Cache Loader (Handbook + FAQ + Calendar) ----------
-PAGES_CACHE: dict[str, dict[int, str]] = {}
-PAGES_MTIME: dict[str, float] = {}
-FAQ_CACHE: dict[str, str] = {}
-FAQ_MTIME: dict[str, float] = {}
+PAGES_CACHE: dict[str, tuple[float, float, dict[int, str]]] = {}
+FAQ_CACHE: dict[str, tuple[float, float, str]] = {}
+ACTIVE_HANDBOOK_CACHE: dict[tuple[str, tuple[str, ...]], tuple[float, dict[str, dict[int, str]]]] = {}
+ACTIVE_FAQ_CACHE: dict[tuple[str, tuple[str, ...]], tuple[float, dict[str, str]]] = {}
 CALENDAR_CACHE: dict[tuple[int, int], tuple[float, list[dict]]] = {}
 CALENDAR_LOCKS: dict[tuple[int, int], asyncio.Lock] = {}
 
@@ -148,26 +149,35 @@ def _resolve_faq_file(branch: str, base_name: str) -> str | None:
     return None
 
 
-def get_handbook_pages(filepath: str) -> dict[int, str]:
-    """Membaca halaman PDF secara otomatis dan me-reload jika file diunggah/diubah di disk."""
+def _get_cached_file(filepath: str, cache: dict, loader, empty_value):
+    """Membaca file dengan cache TTL 7 hari dan re-validasi mtime setelah TTL habis."""
+    now = time.time()
+    entry = cache.get(filepath)
+    if entry and (now - entry[0]) < DOC_CACHE_TTL_SECONDS:
+        return entry[2]
+
     if not os.path.exists(filepath):
-        return {}
+        cache.pop(filepath, None)
+        return empty_value
+
     mtime = os.path.getmtime(filepath)
-    if filepath not in PAGES_CACHE or PAGES_MTIME.get(filepath) != mtime:
-        PAGES_CACHE[filepath] = load_pages(filepath)
-        PAGES_MTIME[filepath] = mtime
-    return PAGES_CACHE[filepath]
+    if entry and entry[1] == mtime:
+        cache[filepath] = (now, mtime, entry[2])
+        return entry[2]
+
+    data = loader(filepath)
+    cache[filepath] = (now, mtime, data)
+    return data
+
+
+def get_handbook_pages(filepath: str) -> dict[int, str]:
+    """Membaca halaman PDF dengan cache 7 hari (auto-reload jika berubah setelah TTL)."""
+    return _get_cached_file(filepath, PAGES_CACHE, load_pages, {})
 
 
 def get_faq_text(filepath: str) -> str:
-    """Membaca isi file FAQ secara otomatis dan me-reload jika file diubah di disk."""
-    if not os.path.exists(filepath):
-        return ""
-    mtime = os.path.getmtime(filepath)
-    if filepath not in FAQ_CACHE or FAQ_MTIME.get(filepath) != mtime:
-        FAQ_CACHE[filepath] = load_faq_text(filepath)
-        FAQ_MTIME[filepath] = mtime
-    return FAQ_CACHE[filepath]
+    """Membaca isi file FAQ dengan cache 7 hari (auto-reload jika berubah setelah TTL)."""
+    return _get_cached_file(filepath, FAQ_CACHE, load_faq_text, "")
 
 
 def parse_branch(val: str | int | None) -> str:
@@ -242,7 +252,13 @@ def get_effective_divisions(divisions: list[str], branch: str = "bintaro") -> li
 
 
 def get_active_sources(divisions: list[str], branch: str = "bintaro") -> dict[str, dict[int, str]]:
-    """Mengumpulkan kamus halaman handbook yang aktif untuk cabang dan sesi ini."""
+    """Mengumpulkan kamus halaman handbook yang aktif untuk cabang dan sesi ini (cache 7 hari)."""
+    cache_key = (branch, tuple(divisions))
+    now = time.time()
+    cached = ACTIVE_HANDBOOK_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < DOC_CACHE_TTL_SECONDS:
+        return cached[1]
+
     sources: dict[str, dict[int, str]] = {}
     general_path = globals().get("GENERAL_PDF_PATH", None)
     resolved_general = _resolve_branch_file(branch, general_path) if general_path else None
@@ -270,11 +286,18 @@ def get_active_sources(divisions: list[str], branch: str = "bintaro") -> dict[st
                 if d_pages:
                     sources[_division_title(d_key)] = d_pages
 
+    ACTIVE_HANDBOOK_CACHE[cache_key] = (now, sources)
     return sources
 
 
 def get_active_faq_sources(divisions: list[str], branch: str = "bintaro") -> dict[str, str]:
-    """Mengumpulkan konten FAQ aktif per cabang & divisi (tanpa nomor halaman)."""
+    """Mengumpulkan konten FAQ aktif per cabang & divisi (tanpa nomor halaman, cache 7 hari)."""
+    cache_key = (branch, tuple(divisions))
+    now = time.time()
+    cached = ACTIVE_FAQ_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < DOC_CACHE_TTL_SECONDS:
+        return cached[1]
+
     faq_sources: dict[str, str] = {}
 
     for d in get_effective_divisions(divisions, branch):
@@ -292,11 +315,12 @@ def get_active_faq_sources(divisions: list[str], branch: str = "bintaro") -> dic
         if text:
             faq_sources["FAQ General"] = text
 
+    ACTIVE_FAQ_CACHE[cache_key] = (now, faq_sources)
     return faq_sources
 
 
 async def fetch_calendar_events(branch_id: int, division_id: int) -> list[dict]:
-    """Mengambil jadwal kalender akademik dari API publik dengan cache TTL & proteksi error."""
+    """Mengambil jadwal kalender akademik dari API publik dengan cache TTL 24 jam & proteksi error."""
     key = (branch_id, division_id)
     now = time.time()
     cached = CALENDAR_CACHE.get(key)
@@ -467,21 +491,16 @@ PARENT PARTNERSHIP & EMPATHETIC TONE PRINCIPLES:
 DOCUMENT, CALENDAR & CITATION RULES:
 5. LANGUAGE: Always respond in the EXACT language used by the user.
 6. CONTEXTUAL & SEMANTIC MAPPING: Intelligently understand user queries and map everyday words (bullying, perundungan, diejek, berantem, jam masuk, jam pulang, hari rabu, seragam, libur, ujian, lebaran, pengambilan rapor, orientasi, dll.) to the handbook, FAQ, or academic calendar.
-7. STRICT MANDATORY CITATIONS & SOURCE-SPECIFIC PAGE RULES (VERY IMPORTANT):
-   - Whenever `found=true`, the `citations` list MUST NOT BE EMPTY! You MUST provide at least one citation.
-   - Match the citation format strictly to the source you used:
-     a) **From HANDBOOK REFERENCES** (`=== <DIVISION> HANDBOOK ===`):
-        * `source`: Exact handbook name (e.g., `"Primary"`, `"Preschool"`, `"DC"`, `"Secondary"`, or `"General"`).
-        * `page`: Exact integer page number from `[<Source> Handbook - Page X]` (e.g., `13`, `14`).
-        * `quote`: Verbatim sentence, clause, or table row from that page.
-     b) **From FAQ REFERENCES** (`=== FAQ <DIVISION> ===`):
-        * `source`: Exact FAQ source name (e.g., `"FAQ Primary"`, `"FAQ Preschool"`, `"FAQ DC"`, `"FAQ Secondary"`, or `"FAQ General"`).
-        * `page`: MUST be `null`! NEVER include or mention any page number for FAQ (neither in `citations` nor in `answer`).
-        * `quote`: Verbatim sentence/Q&A excerpt from the FAQ.
-     c) **From ACADEMIC CALENDAR REFERENCES** (`=== ACADEMIC CALENDAR <DIVISION> ===`):
-        * `source`: Exact calendar source name (e.g., `"Calendar Primary"`, `"Calendar Preschool"`, `"Calendar DC"`, `"Calendar Secondary"`).
-        * `page`: MUST be `null`! NEVER include or mention any page number for Calendar (neither in `citations` nor in `answer`).
-        * `quote`: Exact event line(s) from the calendar (e.g., `"- 2026-09-01 (Tue) s/d 2026-09-04 (Fri): SkillPreneur I"`).
+7. STRICT MANDATORY CITATIONS & SOURCE RULES (VERY IMPORTANT):
+   - **From HANDBOOK REFERENCES** (`=== <DIVISION> HANDBOOK ===`):
+     * Whenever your answer uses HANDBOOK REFERENCES (`found=true`), the `citations` list MUST contain at least 1 Handbook citation:
+       - `source`: Exact handbook name (e.g., `"Primary"`, `"Preschool"`, `"DC"`, `"Secondary"`, or `"General"`).
+       - `page`: Exact integer page number from `[<Source> Handbook - Page X]` (e.g., `13`, `14`).
+       - `quote`: Verbatim sentence, clause, or table row from that page.
+   - **From FAQ REFERENCES** (`=== FAQ <DIVISION> ===`) or **ACADEMIC CALENDAR REFERENCES** (`=== ACADEMIC CALENDAR <DIVISION> ===`):
+     * Set `found=true` and answer clearly and accurately, **WITHOUT mentioning any page numbers**.
+     * **MUST leave `citations` EMPTY `[]`** if the answer comes solely from FAQ and/or Academic Calendar!
+     * If an answer combines Handbook and FAQ/Calendar, include ONLY the Handbook citation(s) in `citations` (do NOT include FAQ or Calendar entries in `citations`).
    - If `found=false`, `citations` MUST be empty `[]`.
 8. ACADEMIC CALENDAR DATE ACCURACY:
    - Use `Current Date (WIB)` ({today_wib}) when answering relative time queries (e.g., "bulan ini", "minggu depan", "libur terdekat", "kegiatan mendatang", "semester 2").
@@ -521,8 +540,8 @@ def verify_quote_in_text(quote: str, text: str) -> bool:
     segments = [s for s in re.split(r"\n|\.\.\.|…", quote) if s.strip()]
     if segments and any(normalize(seg) in text_norm for seg in segments if len(normalize(seg)) >= 6):
         return True
-    # 3. Kecocokan kata kunci (word overlap >= 60%)
-    words = [w for w in q_norm.split() if len(w) > 3]
+    # 3. Kecocokan kata kunci (word overlap >= 60%, unik agar kata berulang tidak menggelembungkan skor)
+    words = list(dict.fromkeys(w for w in q_norm.split() if len(w) > 3))
     if words and (sum(1 for w in words if w in text_norm) / len(words) >= 0.6):
         return True
     return False
@@ -557,36 +576,17 @@ def resolve_citation(
     branch: str = "bintaro",
     faq_sources: dict[str, str] | None = None,
     calendar_sources: dict[str, str] | None = None,
-) -> tuple[str, int | None, str]:
+) -> tuple[str, int, str] | None:
+    """Memvalidasi sitasi Handbook PDF. Mengembalikan None jika sitasi berasal dari FAQ/Kalender (harus kosong)."""
     src_low = (source or "").lower()
     faq_map = faq_sources or {}
     cal_map = calendar_sources or {}
 
-    # 1. Jika sumber eksplisit FAQ atau Calendar -> wajib tanpa nomor halaman (page=None)
-    if "faq" in src_low:
-        matched = _match_text_source(quote, source, faq_map)
-        if matched:
-            return (matched, None, quote)
-        fallback_faq = next(iter(faq_map.keys()), source or "FAQ")
-        return (fallback_faq, None, quote)
+    # Sitasi dari FAQ atau Calendar dikosongkan
+    if "faq" in src_low or "calendar" in src_low or "kalender" in src_low or page is None:
+        return None
 
-    if "calendar" in src_low or "kalender" in src_low:
-        matched = _match_text_source(quote, source, cal_map)
-        if matched:
-            return (matched, None, quote)
-        fallback_cal = next(iter(cal_map.keys()), source or "Calendar")
-        return (fallback_cal, None, quote)
-
-    # 2. Jika model mengirim page=None, cek di FAQ atau Calendar terlebih dahulu
-    if page is None:
-        matched_faq = _match_text_source(quote, source, faq_map)
-        if matched_faq:
-            return (matched_faq, None, quote)
-        matched_cal = _match_text_source(quote, source, cal_map)
-        if matched_cal:
-            return (matched_cal, None, quote)
-
-    # 3. Cek di sumber Handbook PDF (memiliki nomor halaman)
+    # Cek di sumber Handbook PDF pada halaman yang disebut terlebih dahulu
     sources = get_active_sources(divisions, branch)
     target_src = None
     for s_name in sources:
@@ -594,9 +594,16 @@ def resolve_citation(
             target_src = s_name
             break
 
+    if target_src and target_src in sources and verify_quote_in_pages(quote, page, sources[target_src]):
+        return (target_src, page, quote)
+
+    # Jika kutipan cocok langsung dengan FAQ/Calendar (meski model salah melabeli source), abaikan sitasi
+    q_norm = normalize(quote)
+    if len(q_norm) >= 6:
+        if any(q_norm in normalize(t) for t in faq_map.values()) or any(q_norm in normalize(t) for t in cal_map.values()):
+            return None
+
     if target_src and target_src in sources:
-        if verify_quote_in_pages(quote, page, sources[target_src]):
-            return (target_src, page, quote)
         for p in sources[target_src]:
             if p != page and verify_quote_in_pages(quote, p, sources[target_src]):
                 return (target_src, p, quote)
@@ -608,13 +615,9 @@ def resolve_citation(
             if verify_quote_in_pages(quote, p, s_pages):
                 return (s_name, p, quote)
 
-    # 4. Cek lagi di FAQ/Calendar bila kutipan sebenarnya berasal dari sana meski model mengisi page
-    matched_faq = _match_text_source(quote, source, faq_map)
-    if matched_faq:
-        return (matched_faq, None, quote)
-    matched_cal = _match_text_source(quote, source, cal_map)
-    if matched_cal:
-        return (matched_cal, None, quote)
+    # Jika kutipan tidak ada di Handbook tapi cocok dengan FAQ/Calendar -> abaikan sitasi
+    if _match_text_source(quote, source, faq_map) or _match_text_source(quote, source, cal_map):
+        return None
 
     fallback_src = target_src if target_src else (next(iter(sources.keys())) if sources else "Handbook")
     return (fallback_src, page, quote)
@@ -674,6 +677,7 @@ def find_fallback_citations(
     best_source: str | None = None
     best_page: int | None = None
     best_text: str | None = None
+    best_is_handbook = False
     best_score = 0
 
     for s_name, pages in sources.items():
@@ -684,24 +688,21 @@ def find_fallback_citations(
                 best_source = s_name
                 best_page = p_num
                 best_text = text
+                best_is_handbook = True
 
-    for f_name, f_text in (faq_sources or {}).items():
+    for f_text in (faq_sources or {}).values():
         score = _score_text(f_text)
-        if score > best_score:
+        if score >= best_score:
             best_score = score
-            best_source = f_name
-            best_page = None
-            best_text = f_text
+            best_is_handbook = False
 
-    for c_name, c_text in (calendar_sources or {}).items():
+    for c_text in (calendar_sources or {}).values():
         score = _score_text(c_text)
-        if score > best_score:
+        if score >= best_score:
             best_score = score
-            best_source = c_name
-            best_page = None
-            best_text = c_text
+            best_is_handbook = False
 
-    if best_source and best_text and best_score >= 10:
+    if best_is_handbook and best_source and best_page is not None and best_text and best_score >= 10:
         snippet = _extract_best_snippet(best_text, time_matches, date_matches, filtered_words)
         return [CitationOut(source=best_source, page=best_page, quote=snippet)]
 
@@ -734,15 +735,15 @@ class SessionOut(BaseModel):
 class ModelCitation(BaseModel):
     source: str = Field(
         default="Primary",
-        description="Nama sumber: 'Primary'/'Preschool'/'DC'/'Secondary'/'General' (Handbook), 'FAQ <Divisi>' (FAQ), atau 'Calendar <Divisi>' (Kalender)",
+        description="Nama dokumen handbook: 'Primary', 'Preschool', 'DC', 'Secondary', atau 'General'",
     )
-    page: int | None = Field(
-        default=None,
-        description="Nomor halaman persis jika dari Handbook PDF. WAJIB null jika bersumber dari FAQ atau Academic Calendar!",
+    page: int = Field(
+        ...,
+        description="Nomor halaman persis pada Handbook PDF (lihat tag Page X)",
     )
     quote: str = Field(
         ...,
-        description="Kutipan langsung kalimat, baris tabel, atau baris jadwal kalender yang membuktikan jawaban",
+        description="Kutipan langsung kalimat atau baris tabel dari handbook pada halaman tersebut yang membuktikan jawaban",
     )
 
 
@@ -757,7 +758,7 @@ class ModelAnswer(BaseModel):
     )
     citations: list[ModelCitation] = Field(
         default_factory=list,
-        description="WAJIB diisi minimal 1 citation jika found=true. DILARANG KOSONG jika found=true!",
+        description="Wajib diisi minimal 1 citation jika bersumber dari Handbook. KOSONGKAN [] jika hanya bersumber dari FAQ/Kalender atau found=false!",
     )
 
 
@@ -767,7 +768,7 @@ class AskIn(BaseModel):
 
 class CitationOut(BaseModel):
     source: str
-    page: int | None = None
+    page: int
     quote: str
 
 
@@ -856,11 +857,7 @@ async def create_session(body: CreateSessionIn | None = None, _: None = Depends(
     )
 
 
-@app.post(
-    "/sessions/{session_id}/messages",
-    response_model=AnswerOut,
-    response_model_exclude_none=True,
-)
+@app.post("/sessions/{session_id}/messages", response_model=AnswerOut)
 async def send_message(session_id: str, body: AskIn, _: None = Depends(require_token)):
     session = SESSIONS.get(session_id)
     if session is None:
@@ -896,7 +893,7 @@ async def send_message(session_id: str, body: AskIn, _: None = Depends(require_t
         if parsed and parsed.citations:
             for c in parsed.citations:
                 c_src = getattr(c, "source", "Primary")
-                res_source, res_page, res_quote = resolve_citation(
+                resolved = resolve_citation(
                     c.quote,
                     c.page,
                     c_src,
@@ -905,10 +902,13 @@ async def send_message(session_id: str, body: AskIn, _: None = Depends(require_t
                     faq_sources=faq_sources,
                     calendar_sources=calendar_sources,
                 )
-                verified.append(CitationOut(source=res_source, page=res_page, quote=res_quote))
+                if resolved is not None:
+                    res_source, res_page, res_quote = resolved
+                    verified.append(CitationOut(source=res_source, page=res_page, quote=res_quote))
 
-        # Proteksi: jika model mengembalikan found=True tetapi citations kosong
-        if parsed and parsed.found and not verified:
+        # Proteksi: jika model mengembalikan found=True dengan citations kosong karena jawaban dari Handbook
+        # (jika berasal dari FAQ/Kalender, find_fallback_citations akan tetap mengembalikan [])
+        if parsed and parsed.found and not verified and not parsed.citations:
             active_srcs = get_active_sources(session.divisions, session.branch)
             recovered = find_fallback_citations(
                 parsed.answer,
@@ -949,3 +949,13 @@ async def send_message(session_id: str, body: AskIn, _: None = Depends(require_t
 async def close_session(session_id: str, _: None = Depends(require_token)):
     SESSIONS.pop(session_id, None)  # idempotent: tidak error bila sudah tidak ada
     return Response(status_code=204)
+
+
+@app.post("/cache/refresh")
+async def refresh_cache(_: None = Depends(require_token)):
+    PAGES_CACHE.clear()
+    FAQ_CACHE.clear()
+    ACTIVE_HANDBOOK_CACHE.clear()
+    ACTIVE_FAQ_CACHE.clear()
+    CALENDAR_CACHE.clear()
+    return {"status": "ok", "message": "Handbook, FAQ, and calendar caches cleared."}

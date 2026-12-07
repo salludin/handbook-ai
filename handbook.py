@@ -92,7 +92,7 @@ CALENDAR_CACHE_TTL_SECONDS = 24 * 60 * 60  # cache kalender akademik 24 jam (1 h
 DOC_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60  # cache handbook & FAQ 7 hari
 WIB_TZ = timezone(timedelta(hours=7))
 
-MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna")
+MODEL = "gpt-6-luna"
 CONTACT = "School Administration Office / Kantor Sekolah, [isi nomor/email di sini]"
 SESSION_TTL_SECONDS = 30 * 60  # sesi idle 30 menit otomatis dihapus
 MAX_HISTORY_MESSAGES = 12  # 6 tanya-jawab terakhir yang dikirim ke model
